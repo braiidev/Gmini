@@ -58,18 +58,33 @@ class Segment:
 def tokenize_markdown(text: str) -> List[List[Segment]]:
     """`código`, **negrita**, *cursiva*. A PROPÓSITO no interpreta '_' como énfasis NUNCA
     (ni _así_ ni __así__): un 'ls -la' que devuelve nombres snake_case (mi_archivo_final.py)
-    se tiene que ver tal cual, no como texto en cursiva con los '_' comidos."""
+    se tiene que ver tal cual, no como texto en cursiva con los '_' comidos.
+
+    Robusto frente a salida defectuosa del modelo: si un bloque ``` queda sin cerrar, todo lo
+    que sigue se pinta como código (nunca se "pierde" texto); los marcadores huérfanos o mal
+    formados (`sin cerrar, **sin cerrar, ***ambiguo**) se muestran literales en vez de comerse
+    caracteres; y los caracteres de control ya quedaron neutralizados en sanitize_control_chars,
+    que es lo que rompe la vista curses cuando el modelo escupe ANSI/bytes binarios."""
     safe = sanitize_control_chars(text)
     out: List[List[Segment]] = []
     in_code = False
+    fence_open = ""
     # Orden importa: código primero, luego negrita (** literal, 2 asteriscos), luego cursiva
     # (* suelto). A una posición dada, cada alternativa exige su propio literal exacto, así que
-    # no hay ambigüedad entre ** y * (ver tests).
-    inline = re.compile(r"`([^`\n]+)`|\*\*([^*\n]+)\*\*|\*([^*\n]+)\*")
+    # no hay ambigüedad entre ** y * (ver tests). Los grupos vacíos ([^...]+ exige 1+) hacen que
+    # los marcadores sin contenido ("** **" / "`` ") NO se interpreten: quedan literales.
+    inline = re.compile(r"`([^`\n]+)`|\*\*([^*\n]+?)\*\*|\*([^*\s][^*\n]*?)\*")
     for line in safe.splitlines() or [""]:
-        if line.strip().startswith("```"):
-            in_code = not in_code
-            out.append([Segment(line, "dim")])
+        stripped = line.strip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            marker = "```" if stripped.startswith("```") else "~~~"
+            if not in_code:
+                in_code, fence_open = True, marker
+            elif marker == fence_open:
+                in_code, fence_open = False, ""
+            # Si aparece el otro tipo de cerca mientras hay una abierta, es contenido del
+            # bloque (típico de snippets anidados que el modelo genera mal): se pinta como code.
+            out.append([Segment(line, "dim" if not in_code or marker == fence_open else "code")])
             continue
         if in_code:
             out.append([Segment(line, "code")])
@@ -90,6 +105,24 @@ def tokenize_markdown(text: str) -> List[List[Segment]]:
             segs.append(Segment(line[pos:], "normal"))
         out.append(segs)
     return out
+
+
+def split_live_buffer(raw: str) -> Tuple[str, str]:
+    """Para streaming: devuelve (seguro_para_pintar, cola_pendiente).
+
+    La cola contiene sufijos que podrían ser el inicio de un marcador aún incompleto: un ```
+    a medio escribir (devuelto como "\\`\\`"), un backtick/asterisco final, o un carácter ASCII
+    de escape a medio llegar ("\\x1", "\\x1b[3"). Pintar solo lo seguro evita el parpadeo/
+    corruptela de la vista cuando el chunk corta un token por la mitad."""
+    cut = len(raw)
+    for n in (3, 2, 1):
+        tail = raw[-n:]
+        if tail and ("`" in tail or "*" in tail or "\\" in tail):
+            cut = len(raw) - n
+            break
+    if cut > 0 and raw[cut - 1] == "\x1b":
+        cut -= 1
+    return raw[:cut], raw[cut:]
 
 
 class Block:
@@ -1374,6 +1407,17 @@ class Database:
                 ],
             )
 
+    def delete_session(self, sid: str) -> bool:
+        """Borra una sesión y TODO lo suyo (mensajes, log visible, cambios y eventos).
+        Devuelve False si la sesión no existe. No toca internal_logs (auditoria global)."""
+        if not self.q("SELECT 1 FROM sessions WHERE id=?", sid):
+            return False
+        with self.cx:
+            self.cx.execute("DELETE FROM sessions WHERE id=?", (sid,))
+            for table in ("messages", "log", "changes", "events"):
+                self.cx.execute(f"DELETE FROM {table} WHERE session=?", (sid,))
+        return True
+
     def add_log(self, sid: str, turn: int, kind: str, text: str) -> None:
         self.q(
             "INSERT INTO log(session,turn,kind,text,ts) VALUES(?,?,?,?,?)",
@@ -1781,6 +1825,23 @@ class SessionContext:
             )
         ]
 
+    def rm_session(self, sid: str) -> str:
+        """Borra la sesión <sid>. Si era la activa, se crea una nueva en su lugar
+        (y se limpia la vista). Devuelve un mensaje para mostrar; lanza si no existe."""
+        if sid == self.session_id:
+            if not self.confirm(f"¿Borrar la sesión ACTIVA {sid}? No hay vuelta atrás.", True):
+                return f"Cancelado: {sid} sigue en pie."
+            if not self.db.delete_session(sid):
+                raise FileNotFoundError(f"Sesión no encontrada: {sid}")
+            new_sid = self.new_session()
+            return f"Sesión {sid} borrada. Sesión nueva activa: {new_sid}"
+        if not self.db.delete_session(sid):
+            raise FileNotFoundError(f"Sesión no encontrada: {sid}")
+        # si era la última usada guardada en prefs, evitar retomar un id fantasma
+        if self.persistent.get("last_session") == sid:
+            self.persistent.save(last_session=self.session_id)
+        return f"Sesión {sid} borrada."
+
     def prompt_parts(self) -> List[Tuple[str, str]]:
         parts = [("base de Gmini", BASE_RULES)]
         if self.profile["prompt"]:
@@ -2114,8 +2175,15 @@ class NewSessionCommand(Command):
 class SessionsCommand(Command):
     name, summary, group = (
         "/sessions",
-        "lista | /sessions use <id>: restaura y muestra la charla",
+        "lista | use <id> restaura | rm <id> borra",
         "Sesiones",
+    )
+    details = (
+        "/sessions                 → lista (la activa marcada con *)\n"
+        "  /sessions use <id>        → restaura y muestra la charla\n"
+        "  /sessions rm <id>         → borra la sesión y todo su historial (pide confirmación\n"
+        "                              si es la activa; al borrar la activa se crea una nueva)\n"
+        "  /sessions rm --all-older-than <N> → limpia las N sesiones más antiguas (nunca la activa)"
     )
 
     def execute(self, args: List[str], app: "GminiApp") -> None:
@@ -2129,6 +2197,39 @@ class SessionsCommand(Command):
                     f"Ojo: se creó en {workdir}; el workdir actual es {ctx.workdir}.",
                     "warn",
                 )
+            return
+        if len(args) >= 2 and args[0] == "rm" and args[1] != "--all-older-than":
+            prev_sid = ctx.session_id
+            msg = ctx.rm_session(args[1])
+            if msg.startswith("Sesión"):
+                # si borramos la activa (o una con la vista cargada), repintar lo que sigue
+                app.ui.clear()
+                if ctx.session_id == prev_sid:
+                    app.replay()
+                app.refresh_status()
+            app.ui.append(msg, "success" if msg.startswith("Sesión") else "info")
+            return
+        if len(args) >= 4 and args[0] == "rm" and args[1] == "--all-older-than":
+            try:
+                keep = max(1, int(args[3]))
+            except ValueError:
+                app.ui.append("uso: /sessions rm --all-older-than <N>", "error")
+                return
+            doomed = [s for s in ctx.list_sessions()[:-keep] if s != ctx.session_id]
+            if not doomed:
+                app.ui.append("No hay sesiones antiguas que borrar.", "info")
+                return
+            if not ctx.confirm(f"¿Borrar {len(doomed)} sesión(es) antiguas?", True):
+                app.ui.append("Cancelado.", "info")
+                return
+            for sid in doomed:
+                ctx.db.delete_session(sid)
+            app.ui.append(f"{len(doomed)} sesión(es) borradas (se conservó la activa).", "success")
+            return
+        if args:
+            app.ui.append(
+                "uso: /sessions | use <id> | rm <id> | rm --all-older-than <N>", "error"
+            )
             return
         for sid in ctx.list_sessions():
             first = ctx.db.q(
@@ -3284,12 +3385,15 @@ def add_tool_details(
 class StepView:
     """Vista de un paso del agente: bloque Pensando → bloque Respondiendo, según verbosity."""
 
+    _LIVE_TAIL = 1200  # máx de caracteres visibles "en vivo" del stream (el resto igual se guarda)
+
     def __init__(self, ui: Any, verbose: str, meta: str):
         self.ui, self.v = ui, verbose
         self.eph = verbose == "less"
         self.t0 = time.time()
         self.thought: List[str] = []
         self.text: List[str] = []
+        self._live_pending = ""  # sufijo ambiguo (``` / * / ESC a medio chunk): no se pinta aún
         self.think = ui.block_open("think", "Pensando", "Pensó", meta, self.eph)
         self.think_open = True
         self.reply: Optional[Block] = None
@@ -3297,7 +3401,10 @@ class StepView:
 
     @staticmethod
     def _tail(buf: List[str], n: int) -> List[str]:
-        return [l for l in "".join(buf).splitlines() if l.strip()][-n:]
+        joined = "".join(buf)
+        if len(joined) > StepView._LIVE_TAIL:
+            joined = joined[-StepView._LIVE_TAIL :]
+        return [l for l in joined.splitlines() if l.strip()][-n:]
 
     def on_thought(self, chunk: str) -> None:
         self.thought.append(chunk)
@@ -3333,7 +3440,15 @@ class StepView:
                 "reply", "Respondiendo", "Respondió", "", self.eph
             )
         if self.v != "less":
-            self.ui.block_set_details(self.reply, self._tail(self.text, 3), "normal")
+            # No pintamos un sufijo que podría ser el inicio de un marcador (``` cortado por la
+            # mitad, ` o * sueltos, ESC a medio llegar): eso es lo que hace parpadear/romper la
+            # vista mientras llega el stream. Lo guardamos y lo re-evaluamos con el próximo chunk.
+            raw = "".join(self.text)[-400 :]
+            safe, pending = split_live_buffer(raw)
+            if not safe and pending:
+                return  # todavía no hay nada seguro: mostraremos cuando se resuelva
+            self._live_pending = pending
+            self.ui.block_set_details(self.reply, self._tail([safe], 3), "normal")
 
     def finish(
         self, ok: bool = True, err: str = "", usage: Optional[Dict[str, int]] = None
@@ -4025,8 +4140,7 @@ class CursesUI:
             self.scroll_offset += sum(
                 len(wrap_segments(l, self.cols)) for l in self.z1_lines[before:]
             )
-        if self.ctx and len(self.z1_lines) > self.ctx.max_z1_lines:
-            self.z1_lines = self.z1_lines[-self.ctx.max_z1_lines :]
+        self._trim_z1()
         self.redraw_z1()
         curses.doupdate()
 
@@ -4071,6 +4185,14 @@ class CursesUI:
             self.z1_lines.insert(i + 1, line)
         b.details.append(line)
 
+    def _add_detail_line_full(self, b: Block, row: List[Segment]) -> None:
+        i = self._idx(b.details[-1] if b.details else (b.summary_line or b.header))
+        if i < 0:
+            self.z1_lines.append(row)
+        else:
+            self.z1_lines.insert(i + 1, row)
+        b.details.append(row)
+
     def block_open(
         self,
         kind: str,
@@ -4098,13 +4220,20 @@ class CursesUI:
             curses.doupdate()
 
     def block_set_details(self, b: Block, texts: List[str], style: str = "dim") -> None:
+        # máx. 2 filas visuales por detalle: así un chunk raro del modelo (una línea kilométrica
+        # o un bloque binario de cientos de líneas) nunca desplaza/rompe la vista en vivo.
+        width = max(8, self.cols - 4)
         with self.lock:
             for ln in b.details:
                 self._remove(ln)
             b.details = []
             for t in texts:
-                for raw in sanitize_control_chars(t).split("\n"):
-                    self._add_detail_line(b, raw, style)
+                lines = [raw[:400] + ("…" if len(raw) > 400 else "")
+                         for raw in sanitize_control_chars(t).split("\n")]
+                for raw in lines[-2:]:
+                    rows = wrap_segments([Segment("  " + raw, style)], width)
+                    for row in rows[-2:]:
+                        self._add_detail_line_full(b, row)
             self.redraw_z1()
             curses.doupdate()
 
@@ -4230,6 +4359,14 @@ class CursesUI:
                 break
         self.redraw_z1()
         curses.doupdate()
+
+    def _trim_z1(self) -> None:
+        """Recorta Z1 al máximo permitido SIN mover la vista del usuario: si estaba scrolleado,
+        el offset se recalcula respecto del final (que es lo que sigue en pantalla)."""
+        if self.ctx and len(self.z1_lines) > self.ctx.max_z1_lines:
+            excess = len(self.z1_lines) - self.ctx.max_z1_lines
+            self.z1_lines = self.z1_lines[excess:]
+            self.scroll_offset = max(0, self.scroll_offset - excess)
 
     def replace_from(self, index: int, text: str, style: str = "normal") -> None:
         del self.z1_lines[index:]
