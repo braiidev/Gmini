@@ -14,14 +14,19 @@ import datetime as dt
 import difflib
 import hashlib
 import json
+import math
 import os
 import re
+import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
+import wave
 import http.client
 import urllib.error
 import urllib.request
@@ -84,7 +89,13 @@ def tokenize_markdown(text: str) -> List[List[Segment]]:
                 in_code, fence_open = False, ""
             # Si aparece el otro tipo de cerca mientras hay una abierta, es contenido del
             # bloque (típico de snippets anidados que el modelo genera mal): se pinta como code.
-            out.append([Segment(line, "dim" if not in_code or marker == fence_open else "code")])
+            out.append(
+                [
+                    Segment(
+                        line, "dim" if not in_code or marker == fence_open else "code"
+                    )
+                ]
+            )
             continue
         if in_code:
             out.append([Segment(line, "code")])
@@ -427,6 +438,112 @@ class DailyUsage:
             m = rem // 60
             base = f"⚠ {base} ({int(pct * 100)}%) reset {h}h{m}m"
         return base
+
+
+_SPEC = {
+    # attention: doble beep MISMA frec — suena siempre (enfocado o no)
+    "attention": {
+        "seq": [(880, 50, 0.10, False), (880, 50, 0.20, False), (880, 120, 0.20, True)],
+        "gap_ms": 5,
+    },
+    # success: un beep corto y sereno (C6, volumen bajo)
+    "success": {"seq": [(1046, 150, 0.15, False)], "gap_ms": 0},
+    # error: BOOM grave (G3 con caída), más largo que todo attention (~250ms)
+    "error": {"seq": [(250, 50, 0.5, False), (250, 680, 0.4, True)], "gap_ms": 0},
+    # warn: beep corto (D5)
+    "warn": {"seq": [(587, 50, 0.25, False), (490, 100, 0.25, False)], "gap_ms": 0},
+}
+
+
+class Notifier:
+    KINDS = ("attention", "success", "error", "warn")
+
+    def __init__(self, enabled: bool = True, focus_gate: bool = True):
+        self.enabled = enabled
+        self.focus_gate = focus_gate
+        # None = foco desconocido → suena. Cuando enchufes focus detection (CSI 1004),
+        # el gate silencia success/warn/error si estás mirando; attention lo ignora SIEMPRE.
+        self.focused: Optional[bool] = None
+        self._player = self._detect_player()
+        self._cache = Path(tempfile.gettempdir()) / "gmini_sounds"
+        if self._player is not None:
+            self._cache.mkdir(exist_ok=True)
+
+    # ---------- API pública ----------
+    def notify(self, kind: str, force: bool = False) -> Optional[threading.Thread]:
+        try:
+            """Fire-and-forget: no bloquea al caller (clave para ask_key). Devuelve el thread (solo para tests)."""
+            if kind not in _SPEC or not self.enabled:
+                return None
+            if not force and kind != "attention" and self.focus_gate and self.focused:
+                return None
+            t = threading.Thread(target=self._play, args=(kind,), daemon=True)
+            t.start()
+            return t
+        except Exception:
+            return None
+
+    # ---------- síntesis ----------
+    @staticmethod
+    def _synth(freq: float, ms: int, vol: float, decay: bool) -> bytes:
+        sr, n = 44100, max(1, int(44100 * ms / 1000))
+        edge = max(
+            1, int(sr * 0.005)
+        )  # 5ms de attack/release: evita el click de arranque
+        out = bytearray()
+        for i in range(n):
+            env = 1.0
+            if i < edge:
+                env = i / edge
+            elif decay:
+                env = (1 - i / n) ** 1.6  # caída del "boom"
+            elif i > n - edge:
+                env = (n - i) / edge
+            out += struct.pack(
+                "<h", int(vol * 32767 * env * math.sin(2 * math.pi * freq * i / sr))
+            )
+        return bytes(out)
+
+    def _wav(self, freq: float, ms: int, vol: float, decay: bool) -> Path:
+        p = self._cache / f"{int(freq)}_{ms}_{int(vol * 100)}_{int(decay)}.wav"
+        if not p.exists():
+            with wave.open(str(p), "wb") as w:
+                w.setnchannels(1)
+                w.setsampwidth(2)
+                w.setframerate(44100)
+                w.writeframes(self._synth(freq, ms, vol, decay))
+        return p
+
+    # ---------- reproducción ----------
+    @staticmethod
+    def _detect_player() -> Optional[List[str]]:
+        if sys.platform == "darwin":
+            return ["afplay"]
+        if sys.platform.startswith("win"):
+            return None  # usa winsound
+        for cand, flags in (("paplay", []), ("pw-play", []), ("aplay", ["-q"])):
+            if shutil.which(cand):
+                return [cand, *flags]
+        return None
+
+    def _play(self, kind: str) -> None:
+        spec = _SPEC[kind]
+        if self._player is None and not sys.platform.startswith("win"):
+            sys.stdout.write("\a")
+            sys.stdout.flush()  # último recurso: BEL de terminal
+            return
+        for i, (f, ms, vol, decay) in enumerate(spec["seq"]):
+            path = self._wav(f, ms, vol, decay)
+            if sys.platform.startswith("win"):
+                import winsound
+
+                winsound.PlaySound(str(path), winsound.SND_FILENAME)
+            else:
+                subprocess.run(
+                    self._player + [str(path)], check=False, capture_output=True
+                )
+            if i < len(spec["seq"]) - 1 and spec["gap_ms"]:
+                time.sleep(spec["gap_ms"] / 1000)
 
 
 # ───────────────────────────── persistencia ─────────────────────────────
@@ -1829,7 +1946,9 @@ class SessionContext:
         """Borra la sesión <sid>. Si era la activa, se crea una nueva en su lugar
         (y se limpia la vista). Devuelve un mensaje para mostrar; lanza si no existe."""
         if sid == self.session_id:
-            if not self.confirm(f"¿Borrar la sesión ACTIVA {sid}? No hay vuelta atrás.", True):
+            if not self.confirm(
+                f"¿Borrar la sesión ACTIVA {sid}? No hay vuelta atrás.", True
+            ):
                 return f"Cancelado: {sid} sigue en pie."
             if not self.db.delete_session(sid):
                 raise FileNotFoundError(f"Sesión no encontrada: {sid}")
@@ -2224,7 +2343,9 @@ class SessionsCommand(Command):
                 return
             for sid in doomed:
                 ctx.db.delete_session(sid)
-            app.ui.append(f"{len(doomed)} sesión(es) borradas (se conservó la activa).", "success")
+            app.ui.append(
+                f"{len(doomed)} sesión(es) borradas (se conservó la activa).", "success"
+            )
             return
         if args:
             app.ui.append(
@@ -2644,7 +2765,8 @@ class ConfigCommand(Command):
         "                              También por agente (igual que /agent edit <nombre> compact <N>).\n"
         "verbose <less|normal|full> → less: 1 línea viva · normal: detalle y colapsa al terminar · full: nunca colapsa\n"
         "                              (esto sí es global, no por agente)\n"
-        "markdown <on|off>          → off = texto plano, sin negrita/cursiva/código inline (global, persiste)"
+        "markdown <on|off>          → off = texto plano, sin negrita/cursiva/código inline (global, persiste)\n"
+        "sound <on|off>             → activa|desactiva notificaciones sonoras"
     )
 
     def execute(self, args: List[str], app: "GminiApp") -> None:
@@ -2691,10 +2813,16 @@ class ConfigCommand(Command):
                 ),
                 "success",
             )
+        elif len(args) >= 2 and args[0] == "sound" and args[1] in ("on", "off"):
+            app.notifier.enabled = args[1] == "on"
+            app.persistent.save(sound=app.notifier.enabled)
+            ui.append(f"sound: {args[1]} (guardado)", "success")
+            if app.notifier.enabled:
+                app.notifier.notify("attention", force=True)
         else:
             ui.append(
                 "uso: /config max_steps <N> | /config compact <N> | /config verbose <less|normal|full> | "
-                "/config markdown <on|off>",
+                "/config markdown <on|off>  | /config sound <on|off>",
                 "error",
             )
 
@@ -3393,7 +3521,9 @@ class StepView:
         self.t0 = time.time()
         self.thought: List[str] = []
         self.text: List[str] = []
-        self._live_pending = ""  # sufijo ambiguo (``` / * / ESC a medio chunk): no se pinta aún
+        self._live_pending = (
+            ""  # sufijo ambiguo (``` / * / ESC a medio chunk): no se pinta aún
+        )
         self.think = ui.block_open("think", "Pensando", "Pensó", meta, self.eph)
         self.think_open = True
         self.reply: Optional[Block] = None
@@ -3443,7 +3573,7 @@ class StepView:
             # No pintamos un sufijo que podría ser el inicio de un marcador (``` cortado por la
             # mitad, ` o * sueltos, ESC a medio llegar): eso es lo que hace parpadear/romper la
             # vista mientras llega el stream. Lo guardamos y lo re-evaluamos con el próximo chunk.
-            raw = "".join(self.text)[-400 :]
+            raw = "".join(self.text)[-400:]
             safe, pending = split_live_buffer(raw)
             if not safe and pending:
                 return  # todavía no hay nada seguro: mostraremos cuando se resuelva
@@ -3488,6 +3618,8 @@ class GminiApp:
         self.ctx, self.client, self.ui, self.persistent = ctx, client, ui, persistent
         self.ui.ctx = ctx
         self.registry = registry or CommandRegistry()
+        self.notifier = Notifier(enabled=bool(persistent.get("sound", True)))
+        self.ui.notifier = self.notifier
 
     def pick_model(
         self, est_tokens: int, failed: Optional[set] = None
@@ -3708,6 +3840,11 @@ class GminiApp:
         else:
             self.ui.append(f"✗ Turno {t} falló · {stats} · /continue", "h_err")
         self.ui.append_hr()
+        self.notifier.notify(
+            {"ok": "success", "cut": "warn", "cancelled": "warn"}.get(
+                st.outcome, "error"
+            )
+        )
 
     def _run_turn(self, user_input: str, is_retry: bool, st: "TurnStats") -> None:
         ui, ctx = self.ui, self.ctx
@@ -3956,6 +4093,7 @@ class CursesUI:
     ):
         self.stdscr = stdscr
         self.ctx: Optional[SessionContext] = None
+        self.notifier: Optional["Notifier"] = None
         self.color_enabled = color
         self.markdown_enabled = (
             True  # /config markdown off lo apaga: texto plano, sin interpretar nada
@@ -4228,8 +4366,10 @@ class CursesUI:
                 self._remove(ln)
             b.details = []
             for t in texts:
-                lines = [raw[:400] + ("…" if len(raw) > 400 else "")
-                         for raw in sanitize_control_chars(t).split("\n")]
+                lines = [
+                    raw[:400] + ("…" if len(raw) > 400 else "")
+                    for raw in sanitize_control_chars(t).split("\n")
+                ]
                 for raw in lines[-2:]:
                     rows = wrap_segments([Segment("  " + raw, style)], width)
                     for row in rows[-2:]:
@@ -4515,7 +4655,7 @@ class CursesUI:
                     + ctx.db.context_names(),
                     "/agent": ["list", "show", "new", "edit"] + ctx.db.context_names(),
                     "/mode": ["manual", "auto"],
-                    "/config": ["max_steps", "compact", "verbose", "markdown"],
+                    "/config": ["max_steps", "compact", "verbose", "markdown", "sound"],
                     "/theme": ["set", "edit"],
                     "/sessions": ["use", "rm"],
                     "/tools": ["on", "off", "add", "rm"],
@@ -4541,6 +4681,8 @@ class CursesUI:
                 elif cmd == "/config" and done[1] == "verbose":
                     opts = ["less", "normal", "full"]
                 elif cmd == "/config" and done[1] == "markdown":
+                    opts = ["on", "off"]
+                elif cmd == "/config" and done[1] == "sound":
                     opts = ["on", "off"]
                 elif cmd == "/theme" and done[1] == "set":
                     opts = list(ThemeCommand.ALL)
@@ -4729,6 +4871,8 @@ class CursesUI:
         return True
 
     def _ask(self, prompt: str, label: str, read: Callable[[], str]) -> str:
+        if self.notifier:
+            self.notifier.notify("attention")
         self.append(prompt, "warn")
         saved = (
             self.prompt_label,
